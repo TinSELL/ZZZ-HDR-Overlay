@@ -1,0 +1,103 @@
+# ZZZ HDR Overlay (Win10 / Win11 Zero-Injection Real-Time scRGB HDR)
+
+[English](README.md) | **简体中文**
+
+一个专为 **Windows 10 / Windows 11** 设计的轻量级、**零进程注入**实时 SDR → HDR10 / scRGB 转换覆盖层，默认针对《绝区零》（国服 / 国际服 / 日服）全屏无边框窗口自动激活。
+
+在 **Windows 10** 环境下，NVIDIA 官方 RTX HDR 与 Windows Auto HDR 均因 WDDM 3.1 系统限制无法启用；而传统注入式方案（如 Special K / ReShade / RenoDX）需要向游戏进程注入 DLL，存在反作弊风险。本项目仅使用微软官方的 **Windows Graphics Capture (WGC) + Direct3D 11 + DirectComposition**，全程不触碰游戏进程，输出真 16-bit FP16 scRGB 线性 HDR 信号。
+
+---
+
+## 核心特性
+
+- **零进程注入，反作弊安全**：不注入任何 DLL、不修改游戏文件、不调用 `OpenProcess`，仅读取前台窗口标题与窗口区域，并将单窗口捕获句柄交给系统 DWM。
+- **全链路 16-bit FP16 scRGB 无损管线**：WGC 4 缓冲单窗口 FP16 捕获 → 实时 HLSL 感知反向色调映射 → DirectComposition 3 缓冲 FP16 scRGB 穿透覆盖层。
+- **鼠标与光标 100% 原生穿透**：通过 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP` 与 `IsCursorCaptureEnabled(false)` 实现系统级穿透，游戏内 3D 视角隐藏鼠标、菜单光标与输入响应完全正常。
+- **无卡顿独立渲染线程**：渲染线程与 Win32 消息/热键/文件 I/O 线程解耦，开启 `ID3D10Multithread` 保护、Hold-Prev 防纹理读写竞争、`SetGPUThreadPriority(7)` 与无阻塞 `Present(0, 0)`。
+- **保黑暗部字幕提亮**：修复 Windows HDR 下 SDR 游戏暗部发灰（sRGB → Gamma 2.2），同时提供纯黑锁定（`0.000 nits`）的低亮暗字幕提亮曲线，不让 MiniLED / OLED 纯黑背景发灰。
+- **实时分屏对比与热键微调**：所有参数支持游戏内实时调节并自动保存到同目录 `config.ini`。
+
+---
+
+## 使用前提
+
+1. **操作系统**：Windows 10 2004（Build 19041）及以上，或 Windows 11（64 位）。
+2. **显示设置**：已连接支持 HDR 的显示器，并在 Windows 显示设置中开启 **使用 HDR**（快捷键 `Win + Alt + B`）。
+3. **游戏显示模式**：游戏内画面设置必须为 **无边框窗口（全屏无边框）**，分辨率与主显示器一致（独占全屏下覆盖层无法置顶）。
+
+---
+
+## 快速开始
+
+### 方式一：直接运行预编译程序（Releases）
+1. 下载 `ZZZ_HDR_Overlay.exe` 与 `run.bat`（可选复制 `config.example.ini` 并重命名为 `config.ini`）。
+2. 双击 `run.bat` 启动，将控制台窗口放在副屏或最小化。
+3. 切回《绝区零》全屏无边框窗口，覆盖层自动激活；切回桌面自动隐藏。
+
+### 方式二：从源码编译
+需要安装 **Visual Studio 2022（或 Build Tools）** 并勾选 **使用 C++ 的桌面开发** + **Windows 10/11 SDK**。
+
+直接运行：
+```bat
+build.bat
+```
+即可在当前目录生成零外部依赖的 `ZZZ_HDR_Overlay.exe`。
+
+---
+
+## 游戏内快捷键（实时生效并自动保存）
+
+| 快捷键 | 功能说明 |
+| :--- | :--- |
+| `Ctrl + Alt + S` | **分屏对比模式**（左半边原画 / 右半边真 HDR） |
+| `Ctrl + Alt + H` | 一键开关 HDR 覆盖层 |
+| `Ctrl + Alt + P` | 循环切换 4 套内置预设 |
+| `Ctrl + Alt + ↑ / ↓` | 峰值亮度 `±100 nits`（范围 `300 ~ 1400`） |
+| `Ctrl + Alt + ← / →` | 纸白亮度 `±20 nits`（范围 `100 ~ 380`） |
+| `Ctrl + Alt + [ / ]` | 色彩饱和度 `±5%`（范围 `70% ~ 145%`） |
+| `Ctrl + Alt + 1 / 2` | Gamma 对比度 `±0.02`（范围 `1.90 ~ 2.50`） |
+| `Ctrl + Alt + 3 / 4` | 高光滚降 `rolloff_p` `±0.10`（范围 `1.20 ~ 3.80`） |
+| `Ctrl + Alt + 5 / 6` | 边缘保护去色带 `deband` `±0.10`（范围 `0.00 ~ 1.00`） |
+| `Ctrl + Alt + 7 / 8` | 彩光特效权重 `color_boost` `±0.05`（范围 `0.00 ~ 0.80`） |
+| `Ctrl + Alt + 9 / 0` | 保黑暗部/过场低亮字幕提亮 `shadow_lift` `±0.05`（范围 `0.00 ~ 1.00`） |
+| `Ctrl + Alt + V` | 切换呈现同步模式（`0`: 无阻塞直推 [默认] / `1`: 刷新率同步） |
+| `Ctrl + Alt + F` | 开关帧率与四段延迟拆分统计（`wait / draw / pres / close`） |
+| `Ctrl + Alt + R` | 恢复当前预设默认值 |
+| `Ctrl + Alt + Q` | 安全退出并清理覆盖层 |
+
+---
+
+## 参数说明与默认预设
+
+内置预设 1（`均衡二次元默认`）默认配置如下（对应 [config.example.ini](config.example.ini)）：
+
+```ini
+preset=0
+peak_nits=500.0
+paper_white=300.0
+rolloff_p=3.800
+gamma=2.200
+saturation=1.200
+deband=0.000
+color_boost=0.000
+shadow_lift=0.400
+sync=0
+```
+
+- **`peak_nits`**：HDR 输出软滚降峰值上限，请根据显示器实际峰值亮度与个人观感设置。
+- **`paper_white`**：画面主体漫反射与 UI 基准亮度。
+- **`rolloff_p`**：高光扩展指数。调高可压住大面积白墙/UI 不过曝，将峰值集中在极亮高光点；调低则亮部过渡更平缓透亮。
+- **`gamma`**：纯幂律暗部解码曲线（修正 Windows HDR 下 SDR 暗部发灰）。
+- **`shadow_lift`**：仅作用于极暗灰阶（`V = 0.02 ~ 0.40`）的暗部字幕提亮，纯黑 `V = 0` 严格保持 `0.000 nits` 不发灰。
+- **`deband`**：四邻域边缘保护微去色带，`0.00` 时着色器直接跳过采样以保留最锐利细节并降低显存带宽占用。
+- **`color_boost`**：混合最大单通道驱动高光扩展，调高可增强高饱和纯色特效（冰/雷/火/以太）的 HDR 亮度爆发。
+
+---
+
+## 免责声明
+
+本项目仅作为外部桌面窗口视觉后处理工具，完全基于 Windows 公开图形与捕获 API 实现，不修改任何游戏程序或内存。请遵守对应游戏的服务条款，按个人需求自行评估使用。
+
+## License
+
+MIT License — 详见 [LICENSE](LICENSE)。
