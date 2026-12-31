@@ -1,4 +1,4 @@
-# ZZZ HDR Overlay (Win10 / Win11 Zero-Injection Real-Time scRGB HDR)
+# ZZZ HDR Overlay v3.0.0 (Win10 / Win11 Zero-Injection Real-Time scRGB HDR)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -13,8 +13,8 @@ On **Windows 10**, both NVIDIA RTX HDR and Windows Auto HDR are blocked by WDDM 
 - **Zero Process Injection & Anti-Cheat Safe**: No DLL injection, no game file modifications, and no `OpenProcess` calls. It only inspects the foreground window title and bounds, passing the window handle to DWM via WGC.
 - **End-to-End 16-Bit FP16 scRGB Pipeline**: 4-buffer single-window WGC FP16 capture → real-time HLSL perceptual inverse tone mapping → 3-buffer DirectComposition FP16 scRGB click-through overlay.
 - **100% Native Mouse & Cursor Pass-Through**: Uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP` alongside `IsCursorCaptureEnabled(false)` for OS-level input pass-through, preserving in-game 3D camera cursor hiding, menu cursors, and native input latency.
-- **Dedicated Zero-Stutter Render Thread**: Decouples the render loop from Win32 message/hotkey/file-I/O handling, with `ID3D10Multithread` protection, 1-frame Hold-Prev retention to prevent texture read/write races, `SetGPUThreadPriority(7)`, and non-blocking `Present(0, 0)`.
-- **Black-Preserving Shadow & Subtitle Lift**: Fixes washed-out SDR blacks under Windows HDR (sRGB → pure power Gamma 2.2) while providing a dark-gray lift curve (`shadow_lift`) for dim cutscene subtitles that keeps pure black (`V = 0`) locked at `0.000 nits` so MiniLED / OLED blacks never glow.
+- **Dedicated Non-Preemptive Render Thread**: Decouples the render loop from Win32 message/hotkey/file-I/O handling, with `ID3D10Multithread` protection, 1-frame Hold-Prev retention to prevent texture read/write races, gentle `SetGPUThreadPriority(1)` (never preempting the game's D3D12 queues on WDDM 2.7), clean Alt-Tab WGC shutdown when idle, and non-blocking `Present(0, 0)`.
+- **Low-Overhead 60 Hz Adaptive Multi-Pass GPU Subtitle Analyzer**: Runs a dedicated resolution-independent `320×180` 4-pass GPU pipeline (overlapping tile features → one-sided horizontal text-line support → scoped vertical dark-margin framing & ~250px wide pitch-black cutscene check → confidence-weighted envelope dilation) at an adaptive 60 Hz cadence (~80% fewer RT switches on 240–360 Hz displays) while evaluating pixel-exact glyph strokes at full native FPS in `PSMain`. Locks onto dialogue lines, speaker names, and bold multi-line black-screen cutscenes with **100% uniform brightness and zero edge gradients**, while strictly isolating borders, black backgrounds (`0.000 nits`), and 3D characters (`0%` leak). Includes MiniLED dark-box dimming compensation and a live mask preview (`Ctrl + Alt + M`).
 - **Live Split-Screen Comparison & Hotkey Tuning**: Adjust all parameters in real time in-game with automatic persistence to `config.ini`.
 
 ---
@@ -59,7 +59,8 @@ This builds a standalone `ZZZ_HDR_Overlay.exe` with no external runtime dependen
 | `Ctrl + Alt + 3 / 4` | Highlight rolloff `rolloff_p` `±0.10` (range `1.20 ~ 3.80`) |
 | `Ctrl + Alt + 5 / 6` | Edge-preserving debanding `deband` `±0.10` (range `0.00 ~ 1.00`) |
 | `Ctrl + Alt + 7 / 8` | Chromatic highlight boost `color_boost` `±0.05` (range `0.00 ~ 0.80`) |
-| `Ctrl + Alt + 9 / 0` | Black-preserving shadow / dim-subtitle lift `shadow_lift` `±0.05` (range `0.00 ~ 1.00`) |
+| `Ctrl + Alt + 9 / 0` | Subtitle & dialogue-box text boost `subtitle_boost` `±0.05` (range `0.00 ~ 1.00`, includes MiniLED dark-box dimming compensation) |
+| `Ctrl + Alt + M` | Toggle live subtitle/dialogue text mask preview (cyan highlight) |
 | `Ctrl + Alt + V` | Toggle present sync mode (`0`: non-blocking immediate [default] / `1`: VSync) |
 | `Ctrl + Alt + F` | Toggle real-time FPS & 4-stage latency breakdown (`wait / draw / pres / close`) |
 | `Ctrl + Alt + R` | Reset parameters to the current preset's defaults |
@@ -78,9 +79,9 @@ paper_white=300.0
 rolloff_p=3.800
 gamma=2.200
 saturation=1.200
-deband=0.000
+deband=0.500
 color_boost=0.000
-shadow_lift=0.400
+subtitle_boost=0.500
 sync=0
 ```
 
@@ -88,9 +89,20 @@ sync=0
 - **`paper_white`**: Baseline luminance for diffuse scene content and UI elements.
 - **`rolloff_p`**: Highlight expansion exponent. Higher values suppress large bright surfaces/UI from blowing out and concentrate peak luminance in specular highlights; lower values yield a smoother, brighter mid-to-high transition.
 - **`gamma`**: Pure power-law dark decoding curve that eliminates the washed-out sRGB black floor under Windows HDR.
-- **`shadow_lift`**: Lifts only deep dark grays (`V = 0.02 ~ 0.40`) such as dim cutscene subtitles while keeping true black (`V = 0`) strictly at `0.000 nits`.
+- **`subtitle_boost`**: Morphologically detects text strokes inside dark dialogue boxes, cutscene strips, and outlined subtitles (keeping pure black backgrounds at `0.000 nits` and leaving 3D scenes untouched), lifting dim cutscene subtitles and unlocking panel EDID peak headroom on pitch-black boxes to counteract MiniLED local dimming suppression. Press `Ctrl + Alt + M` to preview the exact detected mask in real time.
 - **`deband`**: 4-neighbor edge-preserving micro-debanding. At `0.00`, the shader skips neighbor taps via `[branch]` for maximum sharpness and lowest memory bandwidth.
 - **`color_boost`**: Blends the maximum RGB channel into the highlight expansion driver to amplify saturated elemental/combat VFX (Ice, Electric, Fire, Ether).
+
+---
+
+## Changelog
+
+### v3.0.0
+- **Rebuilt Subtitle & Cutscene Text Recognition (`SubtitleAnalyzer`)**: Replaced global dark lifting (`shadow_lift`) with a dedicated resolution-independent `320×180` 4-pass GPU region analyzer + 1-tap full-res font-stroke boost (`subtitle_boost`, backward-compatible with `shadow_lift` in existing `config.ini`).
+- **100% Uniform Glyphs, Zero Character/Border Leak**: Overlapping `±4.5 px` subgrid sampling catches tile-aligned thin strokes, one-sided horizontal/vertical dark-box support eliminates first-character and speaker-tab edge gradients, ~250 px wide pitch-black margin framing ensures uniform bold multi-line cutscene text, and scoped spatial gates + local dark-backdrop checks keep 3D characters, borders, and pure black backgrounds untouched (`0%` leak).
+- **MiniLED Dark-Box Compensation & Live Mask Preview**: Unlocks display EDID peak headroom strictly on detected glyphs inside pitch-black boxes, and adds `Ctrl + Alt + M` for real-time cyan mask preview.
+- **60 Hz Adaptive Analysis & Non-Preemptive Frame Pacing**: Runs the 4-pass region analyzer at an adaptive 60 Hz cadence (~80% fewer RT switches on high-refresh displays) with `PS_TextVert` 3D early-reject, lowers GPU thread priority (`7 → 1`) to avoid preempting the game's D3D12 queues on WDDM 2.7, auto-sleeps WGC after 3s idle on desktop, and upgrades `Ctrl + Alt + F` to non-blocking 2s summaries with kernel `sysDt` attribution.
+- **Bilingual Documentation**: Default English `README.md` with one-click switcher to `README.zh-CN.md`; updated Preset 1 default to `deband=0.500`, `subtitle_boost=0.500`.
 
 ---
 

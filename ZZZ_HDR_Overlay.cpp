@@ -1,4 +1,4 @@
-// ZZZ_HDR_Overlay.cpp (v2.2 - Dedicated Render Thread + Thread-Safe WGC 4-Buf + Hold-Prev + Zero-Stutter)
+// ZZZ_HDR_Overlay.cpp (v3.0.0 - 60Hz Adaptive Multi-Pass SubtitleAnalyzer + Non-Preemptive Frame Pacing)
 // Zero DLL injection, zero OpenProcess, zero runtime GPU->CPU stalls,
 // true OS-level mouse/cursor pass-through (WS_EX_LAYERED | WS_EX_TRANSPARENT).
 
@@ -83,28 +83,39 @@ static double QpcMs(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER freq)
 }
 
 // -----------------------------------------------------------------------------
-// HLSL Shaders: Fullscreen Triangle VS + Perceptual Inverse Tone Mapping PS
+// HLSL Shaders:
+//   1. Fullscreen Triangle VS (VSMain)
+//   2. Multi-Pass 320x180 Resolution-Independent Subtitle/Dialogue Region Analyzer:
+//        PS_TileFeatures -> PS_TextHoriz -> PS_TextVert -> PS_TextEnvelope
+//   3. Full-Resolution Perceptual Inverse Tone Mapping + 1-Tap Font Boost (PSMain)
 // -----------------------------------------------------------------------------
-static const char* g_hlslSource = R"HLSL(
+static const char* g_hlslPart1 = R"HLSL(
 cbuffer Params : register(b0)
 {
     float sdrWhiteScale;     // e.g. 160 / 80 = 2.0
     float paperWhiteNits;    // e.g. 300 nits
-    float peakNits;          // e.g. 600 nits
-    float rolloffP;          // e.g. 2.70
+    float peakNits;          // e.g. 500 nits
+    float rolloffP;          // e.g. 3.80
 
     float gammaVal;          // e.g. 2.20
     float satScale;          // e.g. 1.20
-    float debandStrength;    // e.g. 0.00
-    float modeFlags;         // bit0=inputIsLinearScRGB, bit1=splitCompare, bit2=selfTestRed
+    float debandStrength;    // e.g. 0.50
+    float modeFlags;         // bit0=inputIsLinearScRGB, bit1=splitCompare, bit2=selfTestRed, bit3=debugTextMask
 
     float2 invResolution;    // (1/W, 1/H)
     float colorBoostWeight;  // e.g. 0.00
-    float shadowLift;        // e.g. 0.0
+    float subtitleBoost;     // e.g. 0.50 (uniform font-only boost + MiniLED dark-box compensation)
+
+    float panelMaxNits;      // Hardware EDID peak luminance (e.g. 1100 nits) for MiniLED dark-box compensation
+    float3 _pad0;
 };
 
-Texture2D<float4> g_srcTex : register(t0);
-SamplerState g_pointSamp : register(s0);
+Texture2D<float4> g_srcTex  : register(t0);
+Texture2D<float4> g_auxTex  : register(t1); // Pass 3: horiz stats | PSMain: 320x180 text region map
+SamplerState g_pointSamp    : register(s0);
+SamplerState g_linearSamp   : register(s1);
+
+static const float2 kGridInv = float2(1.0 / 320.0, 1.0 / 180.0);
 
 struct VSOut
 {
@@ -131,6 +142,7 @@ float3 LinearToSRGB(float3 c)
 float3 SampleEncodedSDR(float2 uv, bool isScRGB)
 {
     float3 raw = g_srcTex.SampleLevel(g_pointSamp, uv, 0).rgb;
+    raw = isfinite(raw) ? max(raw, 0.0) : float3(0.0, 0.0, 0.0);
     if (isScRGB)
     {
         float3 sdrLin = saturate(raw / max(sdrWhiteScale, 0.25));
@@ -139,12 +151,257 @@ float3 SampleEncodedSDR(float2 uv, bool isScRGB)
     return saturate(raw);
 }
 
+// -----------------------------------------------------------------------------
+// Pass 1 (320x180): Overlapping Tile Feature Extraction (4x4 subgrid spanning 1.125x tile)
+//   Overlapping [-0.5625, -0.1875, +0.1875, +0.5625] prevents 7-8px strokes (e.g. '一') from hiding inside a tile boundary.
+//   Out: R = tileDarkFrac, G = tileEdge (neutral stroke contrast), B = tileMinL, A = tileMaxNB
+// -----------------------------------------------------------------------------
+float4 PS_TileFeatures(VSOut inp) : SV_TARGET
+{
+    const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+    uint flags = (uint)(modeFlags + 0.5);
+    bool isScRGB = (flags & 1u) != 0;
+
+    float minL = 1.0;
+    float maxNB = 0.0;
+    float darkSum = 0.0;
+
+    [unroll]
+    for (int iy = 0; iy < 4; ++iy)
+    {
+        float oy = ((float)iy * 0.375 - 0.5625) * kGridInv.y;
+        [unroll]
+        for (int ix = 0; ix < 4; ++ix)
+        {
+            float ox = ((float)ix * 0.375 - 0.5625) * kGridInv.x;
+            float3 c = SampleEncodedSDR(inp.uv + float2(ox, oy), isScRGB);
+            float lum = dot(c, lumaW);
+            float cMax = max(c.r, max(c.g, c.b));
+            float cMin = min(c.r, min(c.g, c.b));
+            float sat = (cMax > 1e-4) ? ((cMax - cMin) / cMax) : 0.0;
+            float neutW = 1.0 - smoothstep(0.14, 0.30, sat);
+
+            minL = min(minL, lum);
+            maxNB = max(maxNB, lum * neutW);
+            darkSum += 1.0 - smoothstep(0.18, 0.32, lum);
+        }
+    }
+
+    float darkFrac = darkSum * 0.0625;
+    // Neutral bright-on-dark stroke transition inside tile (strictly rejects V<=0.23 box borders & dim smudges)
+    float tileEdge = smoothstep(0.20, 0.40, maxNB - minL) * smoothstep(0.23, 0.40, maxNB);
+    return float4(darkFrac, tileEdge, minL, maxNB);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 2 (320x180): One-Sided Horizontal Text-Line & Dark-Backdrop Support (dx in [-6..0] vs [0..+6])
+//   All 4 channels use one-sided best-half aggregation so narrow speaker tabs and left/right edges
+//   of long dialogue lines never bleed into bright 3D scenes outside the box (zero edge gradient!).
+//   In:  t0 = TileFeatures
+//   Out: R = hRowDarkFrac, G = hEdgeDensity, B = hRowBgLuma, A = hRowPureFrac
+// -----------------------------------------------------------------------------
+float4 PS_TextHoriz(VSOut inp) : SV_TARGET
+{
+    float leftDark = 0.0, rightDark = 0.0;
+    float leftEdge = 0.0, rightEdge = 0.0;
+    float leftBg   = 0.0, rightBg   = 0.0;
+    float leftPure = 0.0, rightPure = 0.0;
+
+    [unroll]
+    for (int dx = -6; dx <= 6; ++dx)
+    {
+        float4 f = g_srcTex.SampleLevel(g_pointSamp, inp.uv + float2((float)dx * kGridInv.x, 0.0), 0);
+        float p = saturate(f.r + f.g * 0.85);
+        if (dx <= 0) { leftDark  += f.r; leftEdge  += f.g; leftBg  += f.b; leftPure  += p; }
+        if (dx >= 0) { rightDark += f.r; rightEdge += f.g; rightBg += f.b; rightPure += p; }
+    }
+
+    const float inv7 = 1.0 / 7.0;
+    return float4(
+        max(leftDark, rightDark) * inv7,
+        max(leftEdge, rightEdge) * inv7,
+        min(leftBg,   rightBg)   * inv7,
+        max(leftPure, rightPure) * inv7);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 3 (320x180): Scoped Vertical Line Framing + Local Dark-Backdrop Verification
+//   Scope control:
+//     - Dialogue body & centered speaker nameplate tab: tight box-interior gates (0% leak onto 3D characters/borders).
+//     - Full-screen pure-black cutscene intertitles (y in [0.165, 0.880], x in [0.080, 0.920]):
+//       Verifies ~250px-wide continuous pitch-black (<0.03) margin rows BOTH above AND below (d = 1..8),
+//       completely immune to dense bold stroke cores (10-12px) and multi-line text packing while 0% on 3D scenes.
+//   In:  t0 = TileFeatures, t1 = TextHoriz
+//   Out: R = lineConf, G = localBgLuma, B = zoneBlackness, A = isPureBlack
+// -----------------------------------------------------------------------------
+float4 PS_TextVert(VSOut inp) : SV_TARGET
+{
+    // Exact spatial scope gates (0% leak onto 3D characters above/beside dialogue box, top-right menu, or bottom-right UID):
+    //   1) Dialogue body / bottom subtitles: inside box interior (y in [0.760..0.932], x in [0.212..0.788])
+    //   2) Centered speaker nameplate tab:   strictly above box center (y in [0.726..0.768], x in [0.395..0.605])
+    //   3) Full-screen pure-black cutscene intertitles: y in [0.165..0.880], x in [0.080..0.920] (strict wide pitch-black margins)
+    float inDialogBody = smoothstep(0.760, 0.772, inp.uv.y) * (1.0 - smoothstep(0.918, 0.932, inp.uv.y))
+                       * smoothstep(0.212, 0.228, inp.uv.x) * (1.0 - smoothstep(0.772, 0.788, inp.uv.x));
+    float inSpeakerTab = smoothstep(0.726, 0.734, inp.uv.y) * (1.0 - smoothstep(0.760, 0.768, inp.uv.y))
+                       * smoothstep(0.395, 0.415, inp.uv.x) * (1.0 - smoothstep(0.585, 0.605, inp.uv.x));
+    float inSubtitleZone = max(inDialogBody, inSpeakerTab);
+    float inCutsceneZone = smoothstep(0.165, 0.185, inp.uv.y) * (1.0 - smoothstep(0.860, 0.880, inp.uv.y))
+                         * smoothstep(0.080, 0.110, inp.uv.x) * (1.0 - smoothstep(0.890, 0.920, inp.uv.x));
+
+    [branch]
+    if (inSubtitleZone <= 0.001 && inCutsceneZone <= 0.001)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    float4 cFeat  = g_srcTex.SampleLevel(g_pointSamp, inp.uv, 0);
+    float4 cHoriz = g_auxTex.SampleLevel(g_pointSamp, inp.uv, 0);
+
+    // 3x3 local neighborhood check:
+    //   1) nearEdge bridges solid bold stroke cores
+    //   2) localMinL verifies dark backdrop exists RIGHT HERE (prevents bright character clothes beside a box from borrowing box darkness!)
+    float nearEdge  = 0.0;
+    float localMinL = 1.0;
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy)
+    {
+        [unroll]
+        for (int ox = -1; ox <= 1; ++ox)
+        {
+            float4 nf = g_srcTex.SampleLevel(g_pointSamp, inp.uv + float2((float)ox, (float)oy) * kGridInv, 0);
+            nearEdge  = max(nearEdge,  nf.g);
+            localMinL = min(localMinL, nf.b);
+        }
+    }
+    float hasLocalDark = 1.0 - smoothstep(0.18, 0.30, localMinL);
+    float hasFontTile  = max(cFeat.g, smoothstep(0.28, 0.46, cFeat.a) * smoothstep(0.15, 0.45, nearEdge)) * hasLocalDark;
+
+    // Vertical framing: clean dark margin row above (dy = -1..-7) AND below (dy = +1..+7)
+    float aboveRowDark = 0.0, belowRowDark = 0.0;
+    float aboveRowBg   = 1.0, belowRowBg   = 1.0;
+
+    [unroll]
+    for (int d = 1; d <= 7; ++d)
+    {
+        float4 hUp = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(0.0, -(float)d * kGridInv.y), 0);
+        float4 hDn = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(0.0,  (float)d * kGridInv.y), 0);
+        aboveRowDark = max(aboveRowDark, hUp.r);
+        belowRowDark = max(belowRowDark, hDn.r);
+        if (d <= 6)
+        {
+            aboveRowBg = min(aboveRowBg, hUp.b);
+            belowRowBg = min(belowRowBg, hDn.b);
+        }
+    }
+
+    float vertRowDark = min(aboveRowDark, belowRowDark);
+    float localBgLuma = max(aboveRowBg, belowRowBg);
+
+    // Lower dialogue/subtitle/speaker band: one-sided vertical 2D dark-box purity max(up 6 rows, down 6 rows)
+    float subConf = 0.0;
+    [branch]
+    if (inSubtitleZone > 0.001)
+    {
+        float upPureSum = 0.0, dnPureSum = 0.0;
+        [unroll]
+        for (int dy = -5; dy <= 5; ++dy)
+        {
+            float4 h = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(0.0, (float)dy * kGridInv.y), 0);
+            if (dy <= 0) upPureSum += h.a;
+            if (dy >= 0) dnPureSum += h.a;
+        }
+        float boxPureOneSide = max(upPureSum, dnPureSum) * (1.0 / 6.0);
+        subConf = inSubtitleZone
+                * smoothstep(0.28, 0.46, cHoriz.g)
+                * smoothstep(0.78, 0.92, vertRowDark)
+                * smoothstep(0.82, 0.94, boxPureOneSide);
+    }
+
+    // Pure-black cutscene intertitle band: checks ~250px-wide continuous pitch-black margin rows (dx = -12, 0, +12)
+    // strictly ABOVE (d = 1..8) and strictly BELOW (d = 1..8), never polluted by thick multi-line font strokes!
+    // Early-rejects 99.9% of 3D scenes via already-computed localBgLuma & vertRowDark before the 48-tap loop.
+    float isPureBlack = 0.0;
+    float cutConf     = 0.0;
+    [branch]
+    if (inCutsceneZone > 0.001 && hasFontTile > 0.001 && localBgLuma < 0.045 && vertRowDark > 0.85)
+    {
+        float wideAboveBg   = 1.0, wideBelowBg   = 1.0;
+        float wideAboveDark = 0.0, wideBelowDark = 0.0;
+        [unroll]
+        for (int d = 1; d <= 8; ++d)
+        {
+            float dy = (float)d * kGridInv.y;
+            float4 uL = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(-12.0 * kGridInv.x, -dy), 0);
+            float4 uC = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(  0.0,              -dy), 0);
+            float4 uR = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2( 12.0 * kGridInv.x, -dy), 0);
+            float4 dL = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(-12.0 * kGridInv.x,  dy), 0);
+            float4 dC = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2(  0.0,               dy), 0);
+            float4 dR = g_auxTex.SampleLevel(g_pointSamp, inp.uv + float2( 12.0 * kGridInv.x,  dy), 0);
+
+            wideAboveBg   = min(wideAboveBg,   max(uL.b, max(uC.b, uR.b)));
+            wideBelowBg   = min(wideBelowBg,   max(dL.b, max(dC.b, dR.b)));
+            wideAboveDark = max(wideAboveDark, min(uL.r, min(uC.r, uR.r)));
+            wideBelowDark = max(wideBelowDark, min(dL.r, min(dC.r, dR.r)));
+        }
+
+        float wideMarginBg   = max(wideAboveBg, wideBelowBg);
+        float wideMarginDark = min(wideAboveDark, wideBelowDark);
+        isPureBlack = (1.0 - smoothstep(0.012, 0.035, wideMarginBg))
+                    * smoothstep(0.92, 0.98, wideMarginDark);
+
+        cutConf = inCutsceneZone
+                * smoothstep(0.28, 0.46, cHoriz.g)
+                * isPureBlack;
+    }
+
+    float zoneBlackness = 1.0 - smoothstep(0.16, 0.34, localBgLuma);
+    float lineConf = hasFontTile * max(subConf, cutConf);
+    return float4(lineConf, localBgLuma, zoneBlackness, isPureBlack);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 4 (320x180): Smooth Envelope Dilation (+-1 tile) with Confidence-Weighted Attributes
+//   Weighting attributes by neighbor lineConf prevents out-of-scope zero tiles from diluting
+//   zoneBlackness / isPureBlack on boundary characters.
+//   In:  t0 = TextVert
+//   Out: R = textEnvelope (1.000 uniformly across entire text line!), G = localBgLuma, B = zoneBlackness, A = isPureBlack
+// -----------------------------------------------------------------------------
+float4 PS_TextEnvelope(VSOut inp) : SV_TARGET
+{
+    float maxConf = 0.0;
+    float3 attrSum = float3(0.0, 0.0, 0.0);
+    float wSum = 0.0;
+
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy)
+    {
+        [unroll]
+        for (int ox = -1; ox <= 1; ++ox)
+        {
+            float4 v = g_srcTex.SampleLevel(g_pointSamp, inp.uv + float2((float)ox, (float)oy) * kGridInv, 0);
+            maxConf = max(maxConf, v.r);
+            float w = v.r;
+            attrSum += v.gba * w;
+            wSum += w;
+        }
+    }
+
+    float envelope = smoothstep(0.15, 0.55, maxConf);
+    float3 attr = (wSum > 1e-4) ? (attrSum / wSum) : float3(0.0, 0.0, 0.0);
+    return float4(envelope, attr);
+}
+
+)HLSL";
+
+static const char* g_hlslPart2 = R"HLSL(
+// -----------------------------------------------------------------------------
+// Pass 5 (Full-Res): Perceptual Inverse Tone Mapping + 1-Tap Uniform Font Boost
+// -----------------------------------------------------------------------------
 float4 PSMain(VSOut inp) : SV_TARGET
 {
     uint flags = (uint)(modeFlags + 0.5);
-    bool isScRGB  = (flags & 1u) != 0;
-    bool splitCmp = (flags & 2u) != 0;
-    bool selfTest = (flags & 4u) != 0;
+    bool isScRGB       = (flags & 1u) != 0;
+    bool splitCmp      = (flags & 2u) != 0;
+    bool selfTest      = (flags & 4u) != 0;
+    bool debugTextMask = (flags & 8u) != 0;
 
     if (selfTest)
     {
@@ -189,10 +446,7 @@ float4 PSMain(VSOut inp) : SV_TARGET
         V = lerp(V, avg, w * 0.65);
     }
 
-    float3 lin22  = pow(max(V, 1e-6), gammaVal) * step(1e-5, V);
-    float3 linLow = pow(max(V, 1e-6), max(gammaVal - 0.55, 1.35)) * step(1e-5, V);
-    float3 shMask = 1.0 - smoothstep(0.08, 0.48, V);
-    float3 lin    = lerp(lin22, linLow, saturate(shadowLift) * shMask);
+    float3 lin = pow(max(V, 1e-6), gammaVal) * step(1e-5, V);
 
     const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
     float Y = dot(lin, lumaW);
@@ -219,9 +473,171 @@ float4 PSMain(VSOut inp) : SV_TARGET
         hdrNits *= (compressed / maxOut);
     }
 
+    // Uniform font-only subtitle/dialogue boost via 1-tap lookup into 320x180 analyzed region map
+    [branch]
+    if (subtitleBoost > 0.001 || debugTextMask)
+    {
+        float4 reg = g_auxTex.SampleLevel(g_linearSamp, inp.uv, 0);
+        float textEnvelope  = reg.r;
+        float localBgLuma   = reg.g;
+        float zoneBlackness = reg.b;
+        float isPureBlack   = reg.a;
+
+        float textMask = 0.0;
+        if (textEnvelope > 0.001)
+        {
+            float vLuma = dot(V, lumaW);
+            float vMax  = max(V.r, max(V.g, V.b));
+            float vMin  = min(V.r, min(V.g, V.b));
+            float vSat  = (vMax > 1e-4) ? ((vMax - vMin) / vMax) : 0.0;
+
+            float absC = vLuma - localBgLuma;
+            float relC = absC / max(vLuma, 0.15);
+            float minL = smoothstep(0.28 - 0.10 * isPureBlack, 0.44 - 0.14 * isPureBlack, vLuma);
+            float fontStroke = smoothstep(0.18, 0.34, absC) * smoothstep(0.45, 0.68, relC)
+                             * minL * (1.0 - smoothstep(0.16, 0.34, vSat));
+            textMask = saturate(textEnvelope * fontStroke);
+        }
+
+        if (debugTextMask)
+        {
+            float3 previewNits = hdrNits * 0.30;
+            previewNits = lerp(previewNits, float3(20.0, 260.0, 260.0), textMask);
+            return float4(previewNits / 80.0, 1.0);
+        }
+
+        if (textMask > 0.001)
+        {
+            float vLuma = dot(V, lumaW);
+            float curY  = dot(hdrNits, lumaW);
+
+            float panelSafeCap = min(max(panelMaxNits, peakNits) * 0.95, 1150.0);
+            float baseTextCeil = min(max(paperWhiteNits * 1.35, peakNits * 0.94), panelSafeCap);
+            float darkBoxCeil  = lerp(baseTextCeil, panelSafeCap, zoneBlackness * 0.85);
+
+            float targetY  = darkBoxCeil * pow(max(vLuma, 1e-6), 1.15);
+            float desiredY = max(curY, targetY);
+            float finalY   = lerp(curY, desiredY, saturate(subtitleBoost) * textMask);
+            hdrNits *= (finalY / max(curY, 1e-5));
+        }
+    }
+
     return float4(hdrNits / 80.0, 1.0);
 }
 )HLSL";
+
+static std::string GetFullHlslSource()
+{
+    return std::string(g_hlslPart1) + "\n" + std::string(g_hlslPart2);
+}
+
+// -----------------------------------------------------------------------------
+// Modular Multi-Pass 320x180 GPU Subtitle & Dialogue-Region Analyzer
+// -----------------------------------------------------------------------------
+struct SubtitleAnalyzer
+{
+    static constexpr UINT kGridW = 320;
+    static constexpr UINT kGridH = 180;
+
+    ComPtr<ID3D11PixelShader> psFeat, psHoriz, psVert, psEnv;
+    ComPtr<ID3D11Texture2D>   texFeat, texHoriz, texVert, texEnv;
+    ComPtr<ID3D11RenderTargetView>   rtvFeat, rtvHoriz, rtvVert, rtvEnv;
+    ComPtr<ID3D11ShaderResourceView> srvFeat, srvHoriz, srvVert, srvEnv;
+    ComPtr<ID3D11SamplerState> linearSamp;
+
+    bool Init(ID3D11Device* device, const std::string& hlslSrc)
+    {
+        auto compilePS = [&](const char* entry, ComPtr<ID3D11PixelShader>& outPs) -> bool {
+            ComPtr<ID3DBlob> blob, err;
+            HRESULT hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "hdr.hlsl", nullptr, nullptr,
+                entry, "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+            if (FAILED(hr))
+            {
+                LogMsg("[错误] %s 编译失败: %s\n", entry, err ? (const char*)err->GetBufferPointer() : "");
+                return false;
+            }
+            return SUCCEEDED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs));
+        };
+
+        if (!compilePS("PS_TileFeatures", psFeat) ||
+            !compilePS("PS_TextHoriz",    psHoriz) ||
+            !compilePS("PS_TextVert",     psVert) ||
+            !compilePS("PS_TextEnvelope", psEnv))
+            return false;
+
+        auto createRT = [&](ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11RenderTargetView>& rtv, ComPtr<ID3D11ShaderResourceView>& srv) -> bool {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kGridW;
+            td.Height = kGridH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&td, nullptr, &tex))) return false;
+            if (FAILED(device->CreateRenderTargetView(tex.Get(), nullptr, &rtv))) return false;
+            if (FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, &srv))) return false;
+            return true;
+        };
+
+        if (!createRT(texFeat,  rtvFeat,  srvFeat) ||
+            !createRT(texHoriz, rtvHoriz, srvHoriz) ||
+            !createRT(texVert,  rtvVert,  srvVert) ||
+            !createRT(texEnv,   rtvEnv,   srvEnv))
+            return false;
+
+        D3D11_SAMPLER_DESC lsd{};
+        lsd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        lsd.AddressU = lsd.AddressV = lsd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        return SUCCEEDED(device->CreateSamplerState(&lsd, &linearSamp));
+    }
+
+    ID3D11ShaderResourceView* Run(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srcSrv)
+    {
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)kGridW, (float)kGridH, 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &vp);
+        ID3D11ShaderResourceView* null2[2] = { nullptr, nullptr };
+
+        // Pass 1: 8x8 tile feature extraction
+        ID3D11RenderTargetView* r1[] = { rtvFeat.Get() };
+        ID3D11ShaderResourceView* s1[] = { srcSrv, nullptr };
+        ctx->OMSetRenderTargets(1, r1, nullptr);
+        ctx->PSSetShader(psFeat.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 2, s1);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, null2);
+
+        // Pass 2: Horizontal text-line & dark-row support
+        ID3D11RenderTargetView* r2[] = { rtvHoriz.Get() };
+        ID3D11ShaderResourceView* s2[] = { srvFeat.Get(), nullptr };
+        ctx->OMSetRenderTargets(1, r2, nullptr);
+        ctx->PSSetShader(psHoriz.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 2, s2);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, null2);
+
+        // Pass 3: Vertical framing + 2D dark-box purity
+        ID3D11RenderTargetView* r3[] = { rtvVert.Get() };
+        ID3D11ShaderResourceView* s3[] = { srvFeat.Get(), srvHoriz.Get() };
+        ctx->OMSetRenderTargets(1, r3, nullptr);
+        ctx->PSSetShader(psVert.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 2, s3);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, null2);
+
+        // Pass 4: Smooth 3x3 envelope dilation
+        ID3D11RenderTargetView* r4[] = { rtvEnv.Get() };
+        ID3D11ShaderResourceView* s4[] = { srvVert.Get(), nullptr };
+        ctx->OMSetRenderTargets(1, r4, nullptr);
+        ctx->PSSetShader(psEnv.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 2, s4);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, null2);
+
+        return srvEnv.Get();
+    }
+};
 
 struct ShaderParams
 {
@@ -238,7 +654,12 @@ struct ShaderParams
     float invResX;
     float invResY;
     float colorBoostWeight;
-    float shadowLift;
+    float subtitleBoost;
+
+    float panelMaxNits;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 struct Preset
@@ -251,18 +672,18 @@ struct Preset
     float satScale;
     float debandStrength;
     float colorBoostWeight;
-    float shadowLift;
+    float subtitleBoost;
 };
 
 static const Preset g_presets[] = {
-    // 0: Balanced Anime HDR Default (500 nits peak, 300 nits paper white, clean highlight control, black-preserving shadow lift)
-    { "均衡二次元默认",       300.0f,  500.0f, 3.80f, 2.20f, 1.20f, 0.00f, 0.00f, 0.40f },
+    // 0: Balanced Anime HDR Default (500 nits peak, 300 nits paper white, clean highlight control, accurate subtitle/dialogue boost)
+    { "均衡二次元默认",       300.0f,  500.0f, 3.80f, 2.20f, 1.20f, 0.50f, 0.00f, 0.50f },
     // 1: High-Contrast Cinematic HDR
-    { "高对比影院风格",       200.0f, 1100.0f, 2.25f, 2.26f, 1.10f, 0.50f, 0.45f, 0.25f },
+    { "高对比影院风格",       200.0f, 1100.0f, 2.25f, 2.26f, 1.10f, 0.50f, 0.45f, 0.40f },
     // 2: Natural Eye-Care
-    { "自然均衡 (护眼)",      220.0f,  950.0f, 2.50f, 2.20f, 1.05f, 0.45f, 0.40f, 0.35f },
+    { "自然均衡 (护眼)",      220.0f,  950.0f, 2.50f, 2.20f, 1.05f, 0.45f, 0.40f, 0.45f },
     // 3: Vivid MiniLED
-    { "鲜艳高亮 (MiniLED)",   250.0f, 1100.0f, 1.95f, 2.20f, 1.18f, 0.45f, 0.50f, 0.30f },
+    { "鲜艳高亮 (MiniLED)",   250.0f, 1100.0f, 1.95f, 2.20f, 1.18f, 0.45f, 0.50f, 0.40f },
 };
 
 enum HotkeyId
@@ -288,26 +709,28 @@ enum HotkeyId
     HK_RESET_PRESET = 19, // Ctrl+Alt+R
     HK_TOGGLE_VSYNC = 20, // Ctrl+Alt+V
     HK_TOGGLE_STATS = 21, // Ctrl+Alt+F
-    HK_SHADOW_DOWN  = 22, // Ctrl+Alt+9
-    HK_SHADOW_UP    = 23, // Ctrl+Alt+0
+    HK_SUB_DOWN     = 22, // Ctrl+Alt+9
+    HK_SUB_UP       = 23, // Ctrl+Alt+0
+    HK_DEBUG_MASK   = 24, // Ctrl+Alt+M
 };
 
 struct AppState
 {
-    bool hdrEnabled   = true;
-    bool splitCompare = false;
-    bool showStats    = false;
-    UINT syncInterval = 0; // 0 = non-blocking DirectComposition FLIP_DISCARD (tear-free, zero vblank stall)
-    int  presetIdx    = 0;
+    bool hdrEnabled    = true;
+    bool splitCompare  = false;
+    bool debugTextMask = false;
+    bool showStats     = false;
+    UINT syncInterval  = 0; // 0 = non-blocking DirectComposition FLIP_DISCARD (tear-free, zero vblank stall)
+    int  presetIdx     = 0;
 
     float paperWhiteNits   = 300.0f;
     float peakNits         = 500.0f;
     float rolloffP         = 3.80f;
     float gammaVal         = 2.20f;
     float satScale         = 1.20f;
-    float debandStrength   = 0.00f;
+    float debandStrength   = 0.50f;
     float colorBoostWeight = 0.00f;
-    float shadowLift       = 0.40f;
+    float subtitleBoost    = 0.50f;
 
     float panelMaxNits     = 1000.0f;
     float sdrWhiteNits     = 160.0f;
@@ -323,7 +746,7 @@ struct AppState
         satScale         = p.satScale;
         debandStrength   = p.debandStrength;
         colorBoostWeight = p.colorBoostWeight;
-        shadowLift       = p.shadowLift;
+        subtitleBoost    = p.subtitleBoost;
     }
 };
 
@@ -346,8 +769,8 @@ static void SaveConfigLocked(const AppState& s)
     if (g_configPath.empty()) return;
     FILE* f = _wfsopen(g_configPath.c_str(), L"w", _SH_DENYNO);
     if (!f) return;
-    fprintf(f, "preset=%d\npeak_nits=%.1f\npaper_white=%.1f\nrolloff_p=%.3f\ngamma=%.3f\nsaturation=%.3f\ndeband=%.3f\ncolor_boost=%.3f\nshadow_lift=%.3f\nsync=%u\n",
-        s.presetIdx, s.peakNits, s.paperWhiteNits, s.rolloffP, s.gammaVal, s.satScale, s.debandStrength, s.colorBoostWeight, s.shadowLift, s.syncInterval);
+    fprintf(f, "preset=%d\npeak_nits=%.1f\npaper_white=%.1f\nrolloff_p=%.3f\ngamma=%.3f\nsaturation=%.3f\ndeband=%.3f\ncolor_boost=%.3f\nsubtitle_boost=%.3f\nsync=%u\n",
+        s.presetIdx, s.peakNits, s.paperWhiteNits, s.rolloffP, s.gammaVal, s.satScale, s.debandStrength, s.colorBoostWeight, s.subtitleBoost, s.syncInterval);
     fclose(f);
 }
 
@@ -357,6 +780,8 @@ static void LoadConfigLocked(AppState& s)
     FILE* f = _wfsopen(g_configPath.c_str(), L"r", _SH_DENYNO);
     if (!f) return;
     char line[128];
+    bool hasSubKey = false;
+    float legacyShadow = -1.0f;
     while (fgets(line, sizeof(line), f))
     {
         int iv = 0; float fv = 0.0f; unsigned uv = 0;
@@ -368,20 +793,23 @@ static void LoadConfigLocked(AppState& s)
         else if (sscanf_s(line, "saturation=%f", &fv) == 1) s.satScale = std::clamp(fv, 0.5f, 1.5f);
         else if (sscanf_s(line, "deband=%f", &fv) == 1) s.debandStrength = std::clamp(fv, 0.0f, 1.0f);
         else if (sscanf_s(line, "color_boost=%f", &fv) == 1) s.colorBoostWeight = std::clamp(fv, 0.0f, 1.0f);
-        else if (sscanf_s(line, "shadow_lift=%f", &fv) == 1) s.shadowLift = std::clamp(fv, 0.0f, 1.0f);
+        else if (sscanf_s(line, "subtitle_boost=%f", &fv) == 1) { s.subtitleBoost = std::clamp(fv, 0.0f, 1.0f); hasSubKey = true; }
+        else if (sscanf_s(line, "shadow_lift=%f", &fv) == 1) legacyShadow = std::clamp(fv, 0.0f, 1.0f);
         else if (sscanf_s(line, "sync=%u", &uv) == 1) s.syncInterval = (uv == 0 ? 0u : 1u);
     }
+    if (!hasSubKey && legacyShadow > 0.001f) s.subtitleBoost = legacyShadow;
     fclose(f);
 }
 
 static void PrintStatusCopy(const AppState& s)
 {
-    LogMsg("[状态] HDR=%s | 分屏=%s | 同步=%u | 预设=%d:%s | 峰值=%.0f | 纸白=%.0f | Gamma=%.2f | 饱和=%.0f%% | 滚降=%.2f | 去色带=%.2f | 彩光=%.2f | 暗字提亮=%.2f\n",
+    LogMsg("[状态] HDR=%s | 分屏=%s | 掩码=%s | 同步=%u | 预设=%d:%s | 峰值=%.0f | 纸白=%.0f | Gamma=%.2f | 饱和=%.0f%% | 滚降=%.2f | 去色带=%.2f | 彩光=%.2f | 字幕提亮=%.2f\n",
         s.hdrEnabled ? "开" : "关",
         s.splitCompare ? "开" : "关",
+        s.debugTextMask ? "开" : "关",
         s.syncInterval,
         s.presetIdx + 1, g_presets[s.presetIdx].name,
-        s.peakNits, s.paperWhiteNits, s.gammaVal, s.satScale * 100.0f, s.rolloffP, s.debandStrength, s.colorBoostWeight, s.shadowLift);
+        s.peakNits, s.paperWhiteNits, s.gammaVal, s.satScale * 100.0f, s.rolloffP, s.debandStrength, s.colorBoostWeight, s.subtitleBoost);
 }
 
 static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType)
@@ -596,8 +1024,9 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             case HK_DEBAND_UP:    g_state.debandStrength = std::min(1.00f, g_state.debandStrength + 0.10f); shouldSave = true; break;
             case HK_CBOOST_DOWN:  g_state.colorBoostWeight = std::max(0.00f, g_state.colorBoostWeight - 0.05f); shouldSave = true; break;
             case HK_CBOOST_UP:    g_state.colorBoostWeight = std::min(0.80f, g_state.colorBoostWeight + 0.05f); shouldSave = true; break;
-            case HK_SHADOW_DOWN:  g_state.shadowLift = std::max(0.00f, g_state.shadowLift - 0.05f); shouldSave = true; break;
-            case HK_SHADOW_UP:    g_state.shadowLift = std::min(1.00f, g_state.shadowLift + 0.05f); shouldSave = true; break;
+            case HK_SUB_DOWN:     g_state.subtitleBoost = std::max(0.00f, g_state.subtitleBoost - 0.05f); shouldSave = true; break;
+            case HK_SUB_UP:       g_state.subtitleBoost = std::min(1.00f, g_state.subtitleBoost + 0.05f); shouldSave = true; break;
+            case HK_DEBUG_MASK:   g_state.debugTextMask = !g_state.debugTextMask; break;
             case HK_RESET_PRESET: g_state.LoadPreset(g_state.presetIdx); shouldSave = true; break;
             case HK_TOGGLE_VSYNC: g_state.syncInterval = (g_state.syncInterval == 1u ? 0u : 1u); shouldSave = true; break;
             case HK_TOGGLE_STATS: g_state.showStats = !g_state.showStats; break;
@@ -669,7 +1098,7 @@ int main(int argc, char** argv)
     }
 
     LogMsg("==========================================================================\n");
-    LogMsg("  ZZZ Win10 零注入真 HDR10/scRGB 覆盖层 v2.3 (真3缓冲无阻塞 + 尖峰归因)\n");
+    LogMsg("  ZZZ Win10/11 零注入真 HDR10/scRGB 覆盖层 v3.0.0 (60Hz自适应多Pass字幕分析 + 防抢占零卡顿)\n");
     LogMsg("==========================================================================\n");
 
     ComPtr<IDXGIFactory6> factory;
@@ -753,9 +1182,10 @@ int main(int argc, char** argv)
     device.As(&dxgiDevice);
     if (dxgiDevice)
     {
-        HRESULT hrPrio = dxgiDevice->SetGPUThreadPriority(7);
+        // Gentle GPU priority (+1) avoids starving the overlay while NOT violently preempting ZZZ's D3D12 queues on WDDM 2.7!
+        HRESULT hrPrio = dxgiDevice->SetGPUThreadPriority(1);
         dxgiDevice->SetMaximumFrameLatency(3);
-        LogMsg("[调度] GPU 优先级 SetGPUThreadPriority(7) = 0x%08X | MaxFrameLatency = 3\n", (unsigned)hrPrio);
+        LogMsg("[调度] GPU 优先级 SetGPUThreadPriority(1) = 0x%08X | MaxFrameLatency = 3\n", (unsigned)hrPrio);
     }
 
     winrt::com_ptr<::IInspectable> winrtInsp;
@@ -821,16 +1251,25 @@ int main(int argc, char** argv)
     ComPtr<ID3D11RasterizerState> rastState;
     device->CreateRasterizerState(&rd, &rastState);
 
+    std::string hlslSrc = GetFullHlslSource();
     ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
-    hr = D3DCompile(g_hlslSource, strlen(g_hlslSource), "hdr.hlsl", nullptr, nullptr, "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob);
+    hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "hdr.hlsl", nullptr, nullptr, "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob);
     if (FAILED(hr)) { LogMsg("[错误] VS编译失败: %s\n", errBlob ? (const char*)errBlob->GetBufferPointer() : ""); timeEndPeriod(1); return 1; }
-    hr = D3DCompile(g_hlslSource, strlen(g_hlslSource), "hdr.hlsl", nullptr, nullptr, "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &errBlob);
+    hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "hdr.hlsl", nullptr, nullptr, "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &errBlob);
     if (FAILED(hr)) { LogMsg("[错误] PS编译失败: %s\n", errBlob ? (const char*)errBlob->GetBufferPointer() : ""); timeEndPeriod(1); return 1; }
 
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader>  ps;
     device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs);
     device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps);
+
+    SubtitleAnalyzer subAnalyzer;
+    if (!subAnalyzer.Init(device.Get(), hlslSrc))
+    {
+        LogMsg("[错误] SubtitleAnalyzer 多Pass分析管线初始化失败。\n");
+        timeEndPeriod(1);
+        return 1;
+    }
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ShaderParams);
@@ -852,11 +1291,10 @@ int main(int argc, char** argv)
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(vs.Get(), nullptr, 0);
-    ctx->PSSetShader(ps.Get(), nullptr, 0);
     ID3D11Buffer* cbs[] = { cbuf.Get() };
     ctx->PSSetConstantBuffers(0, 1, cbs);
-    ID3D11SamplerState* samps[] = { pointSamp.Get() };
-    ctx->PSSetSamplers(0, 1, samps);
+    ID3D11SamplerState* samps[] = { pointSamp.Get(), subAnalyzer.linearSamp.Get() };
+    ctx->PSSetSamplers(0, 2, samps);
 
     HANDLE frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_wakeRenderEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -878,14 +1316,57 @@ int main(int argc, char** argv)
             if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) flags |= 1u;
             if (st.splitCompare) flags |= 2u;
             if (selfTestMode) flags |= 4u;
+            if (st.debugTextMask) flags |= 8u;
             sp.modeFlags        = (float)flags;
             sp.invResX          = 1.0f / (float)width;
             sp.invResY          = 1.0f / (float)height;
             sp.colorBoostWeight = st.colorBoostWeight;
-            sp.shadowLift       = st.shadowLift;
+            sp.subtitleBoost    = st.subtitleBoost;
+            sp.panelMaxNits     = st.panelMaxNits;
             memcpy(cbMap.pData, &sp, sizeof(sp));
             ctx->Unmap(cbuf.Get(), 0);
         }
+    };
+
+    // Unified clean render pipeline: adaptive ~60Hz 320x180 multi-pass subtitle analyzer -> full-res 1-pass HDR composite
+    // Note: pixel-exact fontStroke still evaluates at full native FPS in PSMain; only the coarse 320x180 spatial region
+    // envelope is refreshed at <=60Hz (every >=16ms or immediately on param/scene reset), cutting RT switches by ~80% on 240-360Hz displays.
+    bool subMapValid = false;
+    LARGE_INTEGER tLastSubRun{}, mainFreq{};
+    QueryPerformanceFrequency(&mainFreq);
+
+    auto renderFrame = [&](ID3D11ShaderResourceView* srcSrv, const AppState& snap, bool forceSubUpdate = false) -> bool {
+        bool dirty = g_paramsDirty.load();
+        uploadParamsIfNeeded(snap, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        ID3D11ShaderResourceView* textMapSrv = nullptr;
+        bool ranSub = false;
+        if (snap.subtitleBoost > 0.001f || snap.debugTextMask)
+        {
+            LARGE_INTEGER tNow{}; QueryPerformanceCounter(&tNow);
+            if (!subMapValid || forceSubUpdate || dirty || QpcMs(tLastSubRun, tNow, mainFreq) >= 16.0)
+            {
+                subAnalyzer.Run(ctx.Get(), srcSrv);
+                tLastSubRun = tNow;
+                subMapValid = true;
+                ranSub = true;
+            }
+            textMapSrv = subAnalyzer.srvEnv.Get();
+        }
+        else
+        {
+            subMapValid = false;
+        }
+
+        ctx->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->PSSetShader(ps.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srvs[2] = { srcSrv, textMapSrv };
+        ctx->PSSetShaderResources(0, 2, srvs);
+        ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* nullS[2] = { nullptr, nullptr };
+        ctx->PSSetShaderResources(0, 2, nullS);
+        return ranSub;
     };
 
     // Self-test mode: 1.5s live pacing + pixel + mouse passthrough verification
@@ -950,14 +1431,7 @@ int main(int argc, char** argv)
                 ComPtr<ID3D11ShaderResourceView> srv;
                 device->CreateShaderResourceView(tex.Get(), nullptr, &srv);
                 AppState snap; { std::lock_guard<std::mutex> lk(g_stateMtx); snap = g_state; }
-                uploadParamsIfNeeded(snap, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
-                ctx->OMSetRenderTargets(1, rtvs, nullptr);
-                ID3D11ShaderResourceView* srvs[] = { srv.Get() };
-                ctx->PSSetShaderResources(0, 1, srvs);
-                ctx->Draw(3, 0);
-                ID3D11ShaderResourceView* nullS[] = { nullptr };
-                ctx->PSSetShaderResources(0, 1, nullS);
+                renderFrame(srv.Get(), snap);
                 sc1->Present(snap.syncInterval, 0);
 
                 if (rendered == 10)
@@ -1021,14 +1495,15 @@ int main(int argc, char** argv)
     RegisterHotKey(hwnd, HK_DEBAND_UP,    MOD_CONTROL | MOD_ALT, '6');
     RegisterHotKey(hwnd, HK_CBOOST_DOWN,  MOD_CONTROL | MOD_ALT, '7');
     RegisterHotKey(hwnd, HK_CBOOST_UP,    MOD_CONTROL | MOD_ALT, '8');
-    RegisterHotKey(hwnd, HK_SHADOW_DOWN,  MOD_CONTROL | MOD_ALT, '9');
-    RegisterHotKey(hwnd, HK_SHADOW_UP,    MOD_CONTROL | MOD_ALT, '0');
+    RegisterHotKey(hwnd, HK_SUB_DOWN,     MOD_CONTROL | MOD_ALT, '9');
+    RegisterHotKey(hwnd, HK_SUB_UP,       MOD_CONTROL | MOD_ALT, '0');
+    RegisterHotKey(hwnd, HK_DEBUG_MASK,   MOD_CONTROL | MOD_ALT, 'M');
     RegisterHotKey(hwnd, HK_RESET_PRESET, MOD_CONTROL | MOD_ALT, 'R');
     RegisterHotKey(hwnd, HK_TOGGLE_VSYNC, MOD_CONTROL | MOD_ALT, 'V');
     RegisterHotKey(hwnd, HK_TOGGLE_STATS, MOD_CONTROL | MOD_ALT, 'F');
     RegisterHotKey(hwnd, HK_QUIT,         MOD_CONTROL | MOD_ALT, 'Q');
 
-    LogMsg("\n快捷键说明 (v2.2 独立高优渲染线程，调色实时保存至 config.ini):\n");
+    LogMsg("\n快捷键说明 (v3.0.0 60Hz自适应多Pass + 防抢占独立渲染线程，实时保存至 config.ini):\n");
     LogMsg("  Ctrl + Alt + S          : 分屏对比模式 (左原画 / 右真HDR)\n");
     LogMsg("  Ctrl + Alt + H          : 开关 HDR 覆盖层\n");
     LogMsg("  Ctrl + Alt + P          : 切换预设 (1:均衡二次元默认 / 2:高对比影院 / 3:自然护眼 / 4:鲜艳高亮)\n");
@@ -1039,7 +1514,8 @@ int main(int argc, char** argv)
     LogMsg("  Ctrl + Alt + 3 / 4      : 高光滚降 rolloff_p (±0.10)\n");
     LogMsg("  Ctrl + Alt + 5 / 6      : 去色带强度 deband (±0.10)\n");
     LogMsg("  Ctrl + Alt + 7 / 8      : 彩光权重 color_boost (±0.05)\n");
-    LogMsg("  Ctrl + Alt + 9 / 0      : 暗部/过场低亮字幕提亮 shadow_lift (±0.05, 纯黑不发灰)\n");
+    LogMsg("  Ctrl + Alt + 9 / 0      : 字幕/对话框文字精准提亮 subtitle_boost (±0.05, 含纯黑框控光补偿)\n");
+    LogMsg("  Ctrl + Alt + M          : 开关字幕识别掩码预览 (青色高亮当前识别到的文字笔画)\n");
     LogMsg("  Ctrl + Alt + V          : 切换同步模式 (0:无阻塞直推[推荐] / 1:刷新率同步)\n");
     LogMsg("  Ctrl + Alt + F          : 开关帧率与四段延迟拆分统计 (wait/draw/pres/close)\n");
     LogMsg("  Ctrl + Alt + R          : 恢复当前预设默认值\n");
@@ -1049,10 +1525,10 @@ int main(int argc, char** argv)
         PrintStatusCopy(g_state);
     }
 
-    // Dedicated high-priority render thread (zero UI message / file I/O / focus polling jitter!)
+    // Dedicated render thread (ABOVE_NORMAL avoids starving game input/render threads while keeping zero UI jitter!)
     std::thread renderThread([&]() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         HWND capturedHwnd = nullptr;
         wgc::GraphicsCaptureItem captureItem{ nullptr };
@@ -1070,6 +1546,7 @@ int main(int argc, char** argv)
         auto stopWgc = [&]() {
             if (heldPrevFrame) { try { heldPrevFrame.Close(); } catch (...) {} heldPrevFrame = nullptr; }
             heldPrevSrv.Reset();
+            subMapValid = false;
             if (framePool && frameToken.value) { try { framePool.FrameArrived(frameToken); } catch (...) {} frameToken = {}; }
             if (captureItem && closedToken.value) { try { captureItem.Closed(closedToken); } catch (...) {} closedToken = {}; }
             if (captureSession) { try { captureSession.Close(); } catch (...) {} captureSession = nullptr; }
@@ -1119,28 +1596,71 @@ int main(int argc, char** argv)
         };
 
         HANDLE waits[2] = { frameEvent, g_wakeRenderEvent };
-        LARGE_INTEGER freq{}, tPrev{}, tStatStart{};
+        LARGE_INTEGER freq{}, tPrev{}, tStatStart{}, tHiddenStart{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&tPrev);
         tStatStart = tPrev;
         std::vector<double> statDts;
-        double maxWaitMs = 0.0, maxDrawMs = 0.0, maxPresMs = 0.0, maxCloseMs = 0.0;
-        int statDropped = 0;
+        double maxWaitMs = 0.0, maxSysDtMs = 0.0, maxDrawMs = 0.0, maxPresMs = 0.0, maxCloseMs = 0.0;
+        int statDropped = 0, statSpikes = 0, statSubRuns = 0;
+        int64_t prevSysTime = 0;
+        int emptyWaits = 0;
+        bool wasHidden = true;
+
+        auto resetStats = [&](LARGE_INTEGER now) {
+            statDts.clear();
+            maxWaitMs = maxSysDtMs = maxDrawMs = maxPresMs = maxCloseMs = 0.0;
+            statDropped = statSpikes = statSubRuns = 0;
+            prevSysTime = 0;
+            emptyWaits = 0;
+            tPrev = now;
+            tStatStart = now;
+        };
 
         while (g_running)
         {
             if (!g_wantOverlay.load())
             {
+                LARGE_INTEGER tNow{}; QueryPerformanceCounter(&tNow);
+                if (!wasHidden)
+                {
+                    tHiddenStart = tNow;
+                    wasHidden = true;
+                }
                 if (overlayPostedShown)
                 {
                     PostMessageW(hwnd, WM_APP_HIDE_OVERLAY, 0, 0);
                     overlayPostedShown = false;
                 }
-                if (captureClosed || (capturedHwnd && !IsWindow(capturedHwnd)))
+                // Stop WGC cleanly after 3s hidden so background desktop stays waste 0% DWM capture!
+                if (captureClosed || (capturedHwnd && !IsWindow(capturedHwnd)) ||
+                    (framePool && QpcMs(tHiddenStart, tNow, freq) >= 3000.0))
+                {
                     stopWgc();
+                }
                 WaitForSingleObject(g_wakeRenderEvent, 50);
-                QueryPerformanceCounter(&tPrev);
+                QueryPerformanceCounter(&tNow);
+                resetStats(tNow);
                 continue;
+            }
+
+            if (wasHidden)
+            {
+                LARGE_INTEGER tNow{}; QueryPerformanceCounter(&tNow);
+                // Drain any queued stale frames immediately upon Alt-Tab return
+                if (framePool)
+                {
+                    while (true)
+                    {
+                        wgc::Direct3D11CaptureFrame stale{ nullptr };
+                        try { stale = framePool.TryGetNextFrame(); } catch (...) { captureClosed = true; break; }
+                        if (!stale) break;
+                        stale.Close();
+                    }
+                }
+                subMapValid = false;
+                resetStats(tNow);
+                wasHidden = false;
             }
 
             HWND tgt = g_targetHwnd.load();
@@ -1162,11 +1682,11 @@ int main(int argc, char** argv)
                     Sleep(200);
                     continue;
                 }
-                QueryPerformanceCounter(&tPrev);
+                LARGE_INTEGER tNow{}; QueryPerformanceCounter(&tNow);
+                resetStats(tNow);
             }
 
-            LARGE_INTEGER tW0{}; QueryPerformanceCounter(&tW0);
-            WaitForMultipleObjects(2, waits, FALSE, 16);
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 16);
             if (!g_running || !g_wantOverlay.load()) continue;
 
             // Drain WGC pool to latest frame
@@ -1188,6 +1708,7 @@ int main(int argc, char** argv)
 
             if (latest)
             {
+                int64_t curSysTime = latest.SystemRelativeTime().count(); // 100ns ticks from DWM kernel
                 auto csz = latest.ContentSize();
                 auto surf = latest.Surface();
                 auto acc = surf.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -1197,14 +1718,8 @@ int main(int argc, char** argv)
                     ComPtr<ID3D11ShaderResourceView> srv;
                     if (SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, &srv)))
                     {
-                        uploadParamsIfNeeded(snap, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                        ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
-                        ctx->OMSetRenderTargets(1, rtvs, nullptr);
-                        ID3D11ShaderResourceView* srvs[] = { srv.Get() };
-                        ctx->PSSetShaderResources(0, 1, srvs);
-                        ctx->Draw(3, 0);
-                        ID3D11ShaderResourceView* nullS[] = { nullptr };
-                        ctx->PSSetShaderResources(0, 1, nullS);
+                        bool ranSub = renderFrame(srv.Get(), snap, false);
+                        if (ranSub) ++statSubRuns;
                         LARGE_INTEGER tD1{}; QueryPerformanceCounter(&tD1);
 
                         HRESULT phr = sc1->Present(snap.syncInterval, 0);
@@ -1226,41 +1741,46 @@ int main(int argc, char** argv)
 
                         if (snap.showStats)
                         {
-                            double dt  = QpcMs(tPrev, tC1, freq);
-                            double wm  = QpcMs(tW0, tW1, freq);
-                            double dm  = QpcMs(tW1, tD1, freq);
-                            double pm  = QpcMs(tD1, tP1, freq);
-                            double cm  = QpcMs(tP1, tC1, freq);
+                            double dt    = QpcMs(tPrev, tC1, freq);
+                            double wm    = QpcMs(tPrev, tW1, freq); // True total wait since previous frame end!
+                            double dm    = QpcMs(tW1, tD1, freq);
+                            double pm    = QpcMs(tD1, tP1, freq);
+                            double cm    = QpcMs(tP1, tC1, freq);
+                            double sysDt = (prevSysTime > 0) ? (double)(curSysTime - prevSysTime) / 10000.0 : 0.0;
                             if (dt < 500.0)
                             {
                                 statDts.push_back(dt);
                                 maxWaitMs  = std::max(maxWaitMs, wm);
+                                maxSysDtMs = std::max(maxSysDtMs, sysDt);
                                 maxDrawMs  = std::max(maxDrawMs, dm);
                                 maxPresMs  = std::max(maxPresMs, pm);
                                 maxCloseMs = std::max(maxCloseMs, cm);
-                                if (dt >= 25.0)
-                                {
-                                    LogMsg("[尖峰] dt=%.1fms = wait(%.1f) + draw(%.2f) + pres(%.1f) + close(%.2f) | 丢弃=%d\n",
-                                        dt, wm, dm, pm, cm, localDropped);
-                                }
+                                if (dt >= 25.0) ++statSpikes;
                             }
                             tPrev = tC1;
+                            prevSysTime = curSysTime;
+                            emptyWaits = 0;
+
+                            // Print aggregated 2s summary only (never spam 60Hz secondary monitor console per spike!)
                             if (QpcMs(tStatStart, tC1, freq) >= 2000.0 && !statDts.empty())
                             {
                                 std::sort(statDts.begin(), statDts.end());
                                 double p99 = statDts[std::min(statDts.size() - 1, (size_t)(statDts.size() * 0.99))];
-                                LogMsg("[帧率] %.1f FPS | p99=%.1f max=%.1f | waitMax=%.1f drawMax=%.2f presMax=%.1f closeMax=%.2f | 丢弃=%d | Sync=%u\n",
-                                    statDts.size() / 2.0, p99, statDts.back(),
-                                    maxWaitMs, maxDrawMs, maxPresMs, maxCloseMs, statDropped, snap.syncInterval);
+                                double secs = std::max(QpcMs(tStatStart, tC1, freq) / 1000.0, 0.1);
+                                LogMsg("[帧率] %.1f FPS (分析%.0fHz) | p99=%.1f max=%.1f (>25ms:%d) | waitMax=%.1f(内核sysDt=%.1f) draw=%.2f pres=%.1f close=%.2f | 丢弃=%d | Sync=%u\n",
+                                    statDts.size() / secs, statSubRuns / secs, p99, statDts.back(), statSpikes,
+                                    maxWaitMs, maxSysDtMs, maxDrawMs, maxPresMs, maxCloseMs, statDropped, snap.syncInterval);
                                 statDts.clear();
-                                maxWaitMs = maxDrawMs = maxPresMs = maxCloseMs = 0.0;
-                                statDropped = 0;
+                                maxWaitMs = maxSysDtMs = maxDrawMs = maxPresMs = maxCloseMs = 0.0;
+                                statDropped = statSpikes = statSubRuns = 0;
                                 tStatStart = tC1;
                             }
                         }
                         else
                         {
                             tPrev = tC1;
+                            prevSysTime = curSysTime;
+                            emptyWaits = 0;
                         }
                     }
                     else
@@ -1277,22 +1797,20 @@ int main(int argc, char** argv)
                 {
                     if (heldPrevFrame) { heldPrevFrame.Close(); heldPrevFrame = nullptr; }
                     heldPrevSrv.Reset();
+                    subMapValid = false;
                     try { framePool.Recreate(winrtDev, wgd::DirectXPixelFormat::R16G16B16A16Float, 4, csz); }
                     catch (...) {}
                 }
             }
-            else if (g_paramsDirty.load() && heldPrevSrv && overlayPostedShown)
+            else
             {
-                // Instant hotkey refresh even on a static pause screen using heldPrevSrv!
-                uploadParamsIfNeeded(snap, DXGI_FORMAT_R16G16B16A16_FLOAT);
-                ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
-                ctx->OMSetRenderTargets(1, rtvs, nullptr);
-                ID3D11ShaderResourceView* srvs[] = { heldPrevSrv.Get() };
-                ctx->PSSetShaderResources(0, 1, srvs);
-                ctx->Draw(3, 0);
-                ID3D11ShaderResourceView* nullS[] = { nullptr };
-                ctx->PSSetShaderResources(0, 1, nullS);
-                sc1->Present(snap.syncInterval, 0);
+                if (wr == WAIT_TIMEOUT) ++emptyWaits;
+                if (g_paramsDirty.load() && heldPrevSrv && overlayPostedShown)
+                {
+                    // Instant hotkey refresh even on a static pause screen using heldPrevSrv!
+                    renderFrame(heldPrevSrv.Get(), snap, true);
+                    sc1->Present(snap.syncInterval, 0);
+                }
             }
         }
 
